@@ -28,7 +28,23 @@ fn which(exe: &str) -> Result<path::PathBuf> {
             Err(_) => {}
         }
     }
-    Err(anyhow!("err"))
+
+    if exe == "cli" {
+        if let Some(zetty_path) = env::current_exe()
+            .ok()
+            .filter(|path| {
+                path.parent()
+                    .and_then(path::Path::file_name)
+                    .is_some_and(|name| name == "shell-integration")
+            })
+            .and_then(|path| path.parent()?.parent().map(|directory| directory.join(exe)))
+            .filter(|path| path.is_file())
+        {
+            return Ok(zetty_path);
+        }
+    }
+
+    Err(anyhow!("could not find executable {exe:?} in PATH"))
 }
 
 fn positionals(args: &[OsString]) -> Vec<OsString> {
@@ -79,17 +95,25 @@ fn accepts(s: &str) -> bool {
 fn run() -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let open = which("open")?;
-    let zetty = which("zetty")?;
+    let cli = which("cli")?;
 
-    // Check if there are any swiches
-    if args.is_empty() || args.iter().any(|a| a.to_string_lossy().starts_with('-')) {
+    // `--zed` belongs to the CLI, rather than the system `open` command.
+    let uses_custom_zed = args.iter().any(|argument| {
+        let argument = argument.to_string_lossy();
+        argument == "--zed" || argument.starts_with("--zed=")
+    });
+
+    // Check if there are any switches for the system `open` command.
+    if args.is_empty()
+        || (!uses_custom_zed && args.iter().any(|argument| argument.to_string_lossy().starts_with('-')))
+    {
         return passthrough(open, &args);
     }
 
-    // Pass to zetty
+    // Pass to the Zed CLI
     let positionals = positionals(&args);
     if positionals.iter().all(|a| accepts(&a.to_string_lossy())) {
-        passthrough(zetty, &args)
+        passthrough(cli, &args)
     } else {
         passthrough(open, &args)
     }

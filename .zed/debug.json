@@ -10,6 +10,20 @@
     }
   },
   {
+    "label": "Debug cli (CodeLLDB)",
+    "adapter": "CodeLLDB",
+    "build": {
+      "label": "Build cli",
+      "command": "cargo",
+      "args": ["build", "-p", "cli", "--bin", "cli"],
+      "env": {"ZED_STATELESS": "1"}
+    },
+    "program": "$ZED_WORKTREE_ROOT/target/debug/cli",
+    "args": ["--zed", "/Applications/Zetty.app", "https://www.google.com"],
+    "sourceLanguages": ["rust"],
+    "request": "launch"
+  },
+  {
     "label": "Debug Zed (GDB)",
     "adapter": "GDB",
     "build": {

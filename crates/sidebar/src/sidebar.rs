@@ -1,4 +1,7 @@
+mod tab_selector;
 mod thread_switcher;
+
+pub use tab_selector::TabSelector;
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;

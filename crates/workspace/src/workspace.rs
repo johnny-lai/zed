@@ -5200,7 +5200,7 @@ impl Workspace {
         let task = self.load_path(project_path.clone(), window, cx);
         let layout_role = match secondary {
             true => LayoutRole::AltEditor,
-            false =>  LayoutRole::Editor,
+            false => LayoutRole::Editor,
         };
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
@@ -6635,22 +6635,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
-        let pane = match self.layout {
-            Layout::TwoColumn => {
-                let column = match role {
-                    LayoutRole::Terminal | LayoutRole::AltEditor => 0,
-                    LayoutRole::AltTerminal | LayoutRole::Editor => 1,
+        if self.layout == Layout::TwoColumn {
+            let column = match role {
+                LayoutRole::Terminal | LayoutRole::AltEditor => 0,
+                LayoutRole::AltTerminal | LayoutRole::Editor => 1,
+            };
+
+            if self.panes.len() == 1 {
+                let direction = match column {
+                    0 => SplitDirection::Left,
+                    _ => SplitDirection::Right,
                 };
-                self.center.panes().get(column).map(|pane| (*pane).clone())
+                return self.split_pane(self.active_pane.clone(), direction, window, cx);
             }
-            _ => None,
-        };
-        if let Some(pane) = pane {
-            return pane;
+
+            return self
+                .center
+                .panes()
+                .get(column)
+                .map(|pane| (*pane).clone())
+                .unwrap_or_else(|| self.active_pane.clone());
         }
+
         if self.layout != Layout::FreeForm && self.panes.len() == 1 {
             return self.split_pane(self.active_pane.clone(), SplitDirection::Right, window, cx);
         }
+
         self.active_pane.clone()
     }
 
@@ -14649,6 +14659,40 @@ mod tests {
         pane.read_with(cx, |pane, _| {
             assert!(!pane.can_navigate_backward());
             assert!(pane.can_navigate_forward());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_two_column_layout_roles_use_physical_columns(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let editor_pane_id =
+            workspace.read_with(cx, |workspace, _| workspace.active_pane().entity_id());
+        let terminal_pane = workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "1.txt", cx)])
+            });
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            workspace.pane_for_layout_role(LayoutRole::Terminal, window, cx)
+        });
+
+        let alt_editor_pane = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.pane_for_layout_role(LayoutRole::AltEditor, window, cx)
+        });
+
+        assert_eq!(terminal_pane.entity_id(), alt_editor_pane.entity_id());
+        assert_ne!(terminal_pane.entity_id(), editor_pane_id);
+
+        workspace.read_with(cx, |workspace, _| {
+            let panes = workspace.center.panes();
+            assert_eq!(panes.len(), 2);
+            assert_eq!(panes[0].entity_id(), terminal_pane.entity_id());
+            assert_eq!(panes[1].entity_id(), editor_pane_id);
         });
     }
 

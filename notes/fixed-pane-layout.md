@@ -44,7 +44,7 @@ more than one kind:
 | **Terminal** | col 0 (left) | col 0 (left) |
 | **Alt-Terminal** | col 1 (right) | col 1 (middle) |
 | **Editor** | col 1 (right) | col 2 (right) |
-| **Alt-Editor** | col 1 (right) | col 1 (middle) |
+| **Alt-Editor** | col 0 (left) | col 1 (middle) |
 
 New columns default to an empty text buffer regardless of which kinds will
 later target them.
@@ -61,8 +61,8 @@ impl LayoutKind {
     fn default_column_for(self, kind: PaneKind) -> usize {
         use PaneKind::*;
         match (self, kind) {
-            (Self::TwoColumn, Terminal) => 0,
-            (Self::TwoColumn, AltTerminal | Editor | AltEditor) => 1,
+            (Self::TwoColumn, Terminal | AltEditor) => 0,
+            (Self::TwoColumn, AltTerminal | Editor) => 1,
             (Self::ThreeColumn, Terminal) => 0,
             (Self::ThreeColumn, AltTerminal | AltEditor) => 1,
             (Self::ThreeColumn, Editor) => 2,
@@ -110,11 +110,13 @@ indirection without buying extensibility we need.
   `Workspace::set_layout` (workspace.rs:5877) updates it.
 - `Workspace::pane_for_layout_role` (workspace.rs:5881) — resolves a role to
   a pane by matching on `self.layout`:
-  - `Layout::TwoColumn`: static column mapping (`Terminal` → column 0,
-    `AltTerminal`/`Editor`/`AltEditor` → column 1), read off
-    `self.center.panes()` by index.
-  - All other layouts (`FreeForm`, and `ThreeColumn` until it's built out):
-    fall back to `self.active_pane.clone()`.
+  - `Layout::TwoColumn`: static column mapping (`Terminal`/`AltEditor` →
+    column 0, `AltTerminal`/`Editor` → column 1), read off
+    `self.center.panes()` by index. When only one pane is open, the split
+    direction follows that role's target column.
+  - `FreeForm` falls back to `self.active_pane.clone()`.
+  - `ThreeColumn` has no role-specific mapping yet; with one pane it still uses
+    the existing split-right behavior, and otherwise falls back to the active pane.
 
 Not yet done: `ThreeColumn`'s own column mapping, the `last_active_by_kind`
 side table (so reordered panes keep their role), and the two touch points

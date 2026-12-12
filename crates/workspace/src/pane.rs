@@ -9810,6 +9810,7 @@ mod tests {
                                     None,
                                     true,
                                     allow_preview,
+                                    false,
                                     true,
                                     window,
                                     cx,

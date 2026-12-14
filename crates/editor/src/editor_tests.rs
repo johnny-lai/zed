@@ -76,8 +76,8 @@ use util::{
     test::{TempTree, TextRangeMarker, marked_text_ranges, marked_text_ranges_by, sample_text},
 };
 use workspace::{
-    CloseActiveItem, CloseAllItems, CloseOtherItems, MultiWorkspace, NavigationEntry, OpenOptions,
-    Pane, SplitDirection, ToolbarItemLocation, ViewId, Workspace,
+    CloseActiveItem, CloseAllItems, CloseOtherItems, LayoutRole, MultiWorkspace, NavigationEntry,
+    OpenOptions, Pane, SplitDirection, ToolbarItemLocation, ViewId, Workspace,
     item::{FollowEvent, FollowableItem, Item, ItemHandle, SaveOptions},
     register_project_item,
 };
@@ -40203,6 +40203,50 @@ async fn test_reveal_if_open_uses_user_setting_for_loaded_editor(cx: &mut TestAp
     });
     assert_ne!(duplicate_editor, original_editor);
     assert_eq!(right_pane.read_with(cx, |pane, _| pane.items_len()), 1);
+}
+
+#[gpui::test]
+async fn test_new_file_uses_editor_layout_role(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let left_pane = workspace.update_in(cx, |workspace, window, cx| {
+        let left_pane = workspace.active_pane().clone();
+        workspace.split_pane(left_pane.clone(), SplitDirection::Right, window, cx);
+        window.focus(&left_pane.focus_handle(cx), cx);
+        left_pane
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, _| {
+        assert_eq!(workspace.active_pane().entity_id(), left_pane.entity_id());
+    });
+
+    let right_pane = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.pane_for_layout_role(LayoutRole::Editor, window, cx)
+    });
+    assert_ne!(left_pane.entity_id(), right_pane.entity_id());
+
+    let editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            Editor::new_in_workspace(workspace, window, cx)
+        })
+        .await
+        .unwrap();
+
+    workspace.read_with(cx, |workspace, _| {
+        assert_eq!(workspace.active_pane().entity_id(), right_pane.entity_id());
+    });
+    assert_eq!(left_pane.read_with(cx, |pane, _| pane.items_len()), 0);
+    assert!(right_pane.read_with(cx, |pane, _| {
+        pane.items()
+            .any(|item| item.item_id() == editor.entity_id())
+    }));
 }
 
 #[gpui::test]

@@ -3706,7 +3706,37 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
             .iter()
             .any(|region| region.contains(&position));
 
-        if passthrough { ptr::null_mut() } else { hit }
+        if passthrough {
+            // The native child receives the actual click, so GPUI's normal
+            // mouse dispatch never gets a chance to update its focused pane.
+            // Mirror the down event into GPUI before allowing AppKit to
+            // continue hit testing into that child.
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let event: *mut AnyObject = msg_send![app, currentEvent];
+            if !event.is_null() {
+                let event_type: NSEventType = msg_send![event, type];
+                if matches!(
+                    event_type,
+                    NSEventType::LeftMouseDown
+                        | NSEventType::RightMouseDown
+                        | NSEventType::OtherMouseDown
+                ) {
+                    let window_height = lock.content_size().height;
+                    let input = platform_input_from_native(event, Some(window_height));
+                    drop(lock);
+                    if let Some(input) = input {
+                        let mut callback = window_state.as_ref().lock().event_callback.take();
+                        if let Some(callback) = callback.as_mut() {
+                            callback(input);
+                        }
+                        window_state.as_ref().lock().event_callback = callback;
+                    }
+                }
+            }
+            ptr::null_mut()
+        } else {
+            hit
+        }
     }
 }
 

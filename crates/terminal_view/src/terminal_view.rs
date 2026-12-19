@@ -34,9 +34,9 @@ use std::{
 use task::TaskId;
 use terminal::{
     AddWorktree, Clear, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes, MouseInputMode,
-    Paste, PasteText, Point, Range, RemoveWorktree, ScrollLineDown, ScrollLineUp, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus,
-    Terminal, TerminalBounds, ToggleViMode,
+    OpenTarget, Paste, PasteText, Point, Range, RemoveWorktree, ScrollLineDown, ScrollLineUp,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette,
+    TaskState, TaskStatus, Terminal, TerminalBounds, ToggleViMode,
     terminal_settings::{CursorShape, TerminalSettings},
 };
 use terminal_element::TerminalElement;
@@ -1377,25 +1377,29 @@ fn subscribe_for_terminal_events(
                     }
                 }
 
-                Event::Open(maybe_navigation_target) => match maybe_navigation_target {
-                    MaybeNavigationTarget::Url(url) => {
-                        if workspace
-                            .update(cx, |workspace, cx| {
-                                browser_view::open_link(workspace, url, window, cx)
-                            })
-                            .is_err()
-                        {
-                            cx.open_url(url);
+                Event::Open(maybe_navigation_target, open_target) => {
+                    match maybe_navigation_target {
+                        MaybeNavigationTarget::Url(url) => {
+                            if *open_target == OpenTarget::DefaultBrowser {
+                                cx.open_url(url);
+                            } else if workspace
+                                .update(cx, |workspace, cx| {
+                                    browser_view::open_link(workspace, url, window, cx)
+                                })
+                                .is_err()
+                            {
+                                cx.open_url(url);
+                            }
                         }
+                        MaybeNavigationTarget::PathLike(path_like_target) => open_path_like_target(
+                            &workspace,
+                            terminal_view,
+                            path_like_target,
+                            window,
+                            cx,
+                        ),
                     }
-                    MaybeNavigationTarget::PathLike(path_like_target) => open_path_like_target(
-                        &workspace,
-                        terminal_view,
-                        path_like_target,
-                        window,
-                        cx,
-                    ),
-                },
+                }
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {

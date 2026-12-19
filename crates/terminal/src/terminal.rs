@@ -807,7 +807,7 @@ pub enum Event {
     BlinkChanged(bool),
     SelectionsChanged,
     NewNavigationTarget(Option<MaybeNavigationTarget>),
-    Open(MaybeNavigationTarget),
+    Open(MaybeNavigationTarget, OpenTarget),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -829,6 +829,26 @@ pub enum MaybeNavigationTarget {
     PathLike(PathLikeTarget),
 }
 
+/// Where a clicked link should be opened, derived from the modifiers used to click it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// Let the workspace route the link, which opens http(s) links in Zed's browser pane.
+    #[default]
+    InApp,
+    /// Cmd+Alt+click (Ctrl+Alt+click on Linux and Windows): skip the in-app browser and hand
+    /// the URL to the operating system's default browser.
+    DefaultBrowser,
+}
+
+/// What to do with a hyperlink found under the mouse.
+#[derive(Clone, Copy, Debug)]
+enum HyperlinkAction {
+    /// Only update the hovered-link tooltip.
+    Hover,
+    /// Open the link, in the location requested by the click's modifiers.
+    Open(OpenTarget),
+}
+
 #[derive(Clone)]
 enum InternalEvent {
     Resize(TerminalBounds),
@@ -838,8 +858,8 @@ enum InternalEvent {
     ScrollToPoint(Point),
     SetSelection(Option<Selection>),
     UpdateSelection(GpuiPoint<Pixels>),
-    FindHyperlink(GpuiPoint<Pixels>, bool),
-    ProcessHyperlink(HyperlinkMatch, bool),
+    FindHyperlink(GpuiPoint<Pixels>, HyperlinkAction),
+    ProcessHyperlink(HyperlinkMatch, HyperlinkAction),
     // Whether keep selection when copy
     Copy(Option<bool>),
     // Vi mode events
@@ -1998,8 +2018,8 @@ impl Terminal {
                 trace!("Performing vi motion: motion={motion:?}");
                 vi_motion(term, *motion);
             }
-            InternalEvent::FindHyperlink(position, open) => {
-                trace!("Finding hyperlink at position: position={position:?}, open={open:?}");
+            InternalEvent::FindHyperlink(position, action) => {
+                trace!("Finding hyperlink at position: position={position:?}, action={action:?}");
 
                 let point = grid_point(
                     *position,
@@ -2015,18 +2035,18 @@ impl Terminal {
                 ) {
                     Some(hyperlink) => {
                         let history_size = term.history_size();
-                        self.process_hyperlink(hyperlink, *open, history_size, cx);
+                        self.process_hyperlink(hyperlink, *action, history_size, cx);
                     }
                     None => {
                         self.clear_hyperlink(cx);
                     }
                 }
             }
-            InternalEvent::ProcessHyperlink(hyperlink, open) => {
+            InternalEvent::ProcessHyperlink(hyperlink, action) => {
                 // history_size must be read here since process_hyperlink cannot lock term
                 // (sync() already holds the lock when dispatching events)
                 let history_size = term.history_size();
-                self.process_hyperlink(hyperlink.clone(), *open, history_size, cx);
+                self.process_hyperlink(hyperlink.clone(), *action, history_size, cx);
             }
         }
     }
@@ -2034,7 +2054,7 @@ impl Terminal {
     fn process_hyperlink(
         &mut self,
         hyperlink: HyperlinkMatch,
-        open: bool,
+        action: HyperlinkAction,
         history_size: usize,
         cx: &mut Context<Self>,
     ) {
@@ -2067,10 +2087,11 @@ impl Terminal {
             })
         };
 
-        if open {
-            cx.emit(Event::Open(target));
-        } else {
-            self.update_selected_word(prev_hovered_word, range, maybe_url_or_path, target, cx);
+        match action {
+            HyperlinkAction::Open(open_target) => cx.emit(Event::Open(target, open_target)),
+            HyperlinkAction::Hover => {
+                self.update_selected_word(prev_hovered_word, range, maybe_url_or_path, target, cx);
+            }
         }
     }
 
@@ -2791,7 +2812,7 @@ impl Terminal {
         self.last_hyperlink_search_position = Some(position);
         self.events.push_back(InternalEvent::FindHyperlink(
             position - self.last_content.terminal_bounds.bounds.origin,
-            false,
+            HyperlinkAction::Hover,
         ));
         cx.notify();
     }
@@ -2965,6 +2986,14 @@ impl Terminal {
     pub fn mouse_up(&mut self, e: &MouseUpEvent, mode: MouseInputMode, cx: &mut Context<Self>) {
         let setting = TerminalSettings::get_global(cx);
 
+        // Alt alongside the secondary modifier asks for the OS default browser instead of letting
+        // the workspace route the link to Zed's own browser pane.
+        let open_target = if e.modifiers.secondary(cx) && e.modifiers.alt {
+            OpenTarget::DefaultBrowser
+        } else {
+            OpenTarget::InApp
+        };
+
         let position = e.position - self.last_content.terminal_bounds.bounds.origin;
         if let Some(mouse_down_hyperlink) = self.mouse_down_hyperlink.take() {
             let point = grid_point(
@@ -2977,8 +3006,10 @@ impl Terminal {
                 .find_hyperlink_at_point(point)
                 .is_some_and(|mouse_up_hyperlink| mouse_up_hyperlink == mouse_down_hyperlink)
             {
-                self.events
-                    .push_back(InternalEvent::ProcessHyperlink(mouse_down_hyperlink, true));
+                self.events.push_back(InternalEvent::ProcessHyperlink(
+                    mouse_down_hyperlink,
+                    HyperlinkAction::Open(open_target),
+                ));
                 self.selection_phase = SelectionPhase::Ended;
                 self.last_mouse = None;
                 self.mouse_down_position = None;
@@ -3023,12 +3054,15 @@ impl Terminal {
                 {
                     // Emit instead of opening directly so the workspace can
                     // route the URL to a browser pane.
-                    cx.emit(Event::Open(MaybeNavigationTarget::Url(
-                        link.uri().to_string(),
-                    )));
+                    cx.emit(Event::Open(
+                        MaybeNavigationTarget::Url(link.uri().to_string()),
+                        open_target,
+                    ));
                 } else if e.modifiers.secondary(cx) {
-                    self.events
-                        .push_back(InternalEvent::FindHyperlink(position, true));
+                    self.events.push_back(InternalEvent::FindHyperlink(
+                        position,
+                        HyperlinkAction::Open(open_target),
+                    ));
                 }
             }
         }
@@ -5443,6 +5477,41 @@ mod tests {
             terminal.mouse_up(&mouse_up, MouseInputMode::ReportToTerminal, cx);
         }
 
+        fn ctrl_alt_mouse_down_at(
+            terminal: &mut Terminal,
+            position: GpuiPoint<Pixels>,
+            cx: &mut Context<Terminal>,
+        ) {
+            let mouse_down = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::secondary_key(cx)
+                },
+                click_count: 1,
+                first_mouse: true,
+            };
+            terminal.mouse_down(&mouse_down, MouseInputMode::ReportToTerminal, cx);
+        }
+
+        fn ctrl_alt_mouse_up_at(
+            terminal: &mut Terminal,
+            position: GpuiPoint<Pixels>,
+            cx: &mut Context<Terminal>,
+        ) {
+            let mouse_up = MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::secondary_key(cx)
+                },
+                click_count: 1,
+            };
+            terminal.mouse_up(&mouse_up, MouseInputMode::ReportToTerminal, cx);
+        }
+
         macro_rules! any_event_matches {
             ($terminal:ident, $event:pat) => {
                 $terminal.events.iter().any(|event| matches!(event, $event))
@@ -5459,8 +5528,50 @@ mod tests {
                 ctrl_mouse_up_at(terminal, click_position, cx);
 
                 assert!(
-                    any_event_matches!(terminal, InternalEvent::ProcessHyperlink(_, true)),
+                    any_event_matches!(
+                        terminal,
+                        InternalEvent::ProcessHyperlink(_, HyperlinkAction::Open(_))
+                    ),
                     "Should have ProcessHyperlink event when ctrl+clicking on same hyperlink position"
+                );
+            });
+        }
+
+        #[gpui::test]
+        async fn test_ctrl_click_without_alt_opens_in_app(cx: &mut TestAppContext) {
+            let terminal = init_terminal_test(cx, b"Visit https://zed.dev/ for more\r\n");
+
+            terminal.update(cx, |terminal, cx| {
+                let click_position = point(px(80.0), px(10.0));
+                ctrl_mouse_down_at(terminal, click_position, cx);
+                ctrl_mouse_up_at(terminal, click_position, cx);
+
+                assert!(any_event_matches!(
+                    terminal,
+                    InternalEvent::ProcessHyperlink(_, HyperlinkAction::Open(OpenTarget::InApp))
+                ));
+            });
+        }
+
+        #[gpui::test]
+        async fn test_ctrl_alt_click_opens_in_default_browser(cx: &mut TestAppContext) {
+            let terminal = init_terminal_test(cx, b"Visit https://zed.dev/ for more\r\n");
+
+            terminal.update(cx, |terminal, cx| {
+                let click_position = point(px(80.0), px(10.0));
+                ctrl_alt_mouse_down_at(terminal, click_position, cx);
+                ctrl_alt_mouse_up_at(terminal, click_position, cx);
+
+                assert!(any_event_matches!(
+                    terminal,
+                    InternalEvent::ProcessHyperlink(
+                        _,
+                        HyperlinkAction::Open(OpenTarget::DefaultBrowser)
+                    )
+                ));
+                assert!(
+                    terminal.take_pty_write_log().is_empty(),
+                    "a consumed link click must not be reported to the PTY"
                 );
             });
         }
@@ -5477,7 +5588,10 @@ mod tests {
             ctrl_mouse_up_at(terminal, click_position, cx);
 
             assert!(
-                any_event_matches!(terminal, InternalEvent::ProcessHyperlink(_, true)),
+                any_event_matches!(
+                    terminal,
+                    InternalEvent::ProcessHyperlink(_, HyperlinkAction::Open(_))
+                ),
                 "Should have ProcessHyperlink event when ctrl+clicking on same hyperlink position in mouse mode"
             );
             assert!(
@@ -5513,7 +5627,7 @@ mod tests {
 
                 assert!(any_event_matches!(
                     terminal,
-                    InternalEvent::ProcessHyperlink(_, true)
+                    InternalEvent::ProcessHyperlink(_, HyperlinkAction::Open(_))
                 ));
                 assert!(terminal.take_pty_write_log().is_empty());
             });
@@ -5682,7 +5796,10 @@ mod tests {
                 ctrl_mouse_up_at(terminal, up_position, cx);
 
                 assert!(
-                    any_event_matches!(terminal, InternalEvent::ProcessHyperlink(_, true)),
+                    any_event_matches!(
+                        terminal,
+                        InternalEvent::ProcessHyperlink(_, HyperlinkAction::Open(_))
+                    ),
                     "Should have ProcessHyperlink event when dragging within hyperlink bounds"
                 );
             });

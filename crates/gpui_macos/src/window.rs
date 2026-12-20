@@ -497,6 +497,11 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         decl.add_method(sel!(close), close_window as extern "C" fn(_, Sel));
 
         decl.add_method(
+            sel!(sendEvent:),
+            send_event as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+
+        decl.add_method(
             sel!(draggingEntered:),
             dragging_entered as extern "C" fn(_, Sel, *mut AnyObject) -> NSDragOperation,
         );
@@ -3677,6 +3682,21 @@ extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &AnyObject, _: 
     }
 }
 
+/// Whether `point` is in a native-view passthrough region.
+/// Uses `try_lock`: AppKit may call this while GPUI holds the lock.
+fn is_native_view_passthrough(window_state: &Arc<Mutex<MacWindowState>>, point: NSPoint) -> bool {
+    let Some(lock) = window_state.as_ref().try_lock() else {
+        return false;
+    };
+    if lock.native_view_passthrough.is_empty() {
+        return false;
+    }
+    let position = convert_mouse_position(point, lock.content_size().height);
+    lock.native_view_passthrough
+        .iter()
+        .any(|region| region.contains(&position))
+}
+
 /// Lets mouse events reach natively embedded views, which are siblings *behind*
 /// this view and would otherwise never be hit-tested. Returning a null pointer makes
 /// AppKit continue on to the views below.
@@ -3686,27 +3706,34 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
         if hit.is_null() {
             return hit;
         }
-
-        let window_state = get_window_state(this);
-        // AppKit calls this at arbitrary points in the event loop, potentially
-        // while GPUI holds the lock. Never block: fall back to handling the
-        // event ourselves rather than risk deadlocking the main thread.
-        let Some(lock) = window_state.as_ref().try_lock() else {
-            return hit;
-        };
-        if lock.native_view_passthrough.is_empty() {
-            return hit;
+        if is_native_view_passthrough(&get_window_state(this), point) {
+            ptr::null_mut()
+        } else {
+            hit
         }
+    }
+}
 
-        // `point` is in the superview's coordinates, which share this view's
-        // origin and size, so this is the usual bottom-left to top-left flip.
-        let position = convert_mouse_position(point, lock.content_size().height);
-        let passthrough = lock
-            .native_view_passthrough
-            .iter()
-            .any(|region| region.contains(&position));
-
-        if passthrough { ptr::null_mut() } else { hit }
+/// Notify GPUI of mouse-downs in passthrough regions before forwarding the
+/// real event to the embedded view. `hitTest:` returns nil there, so GPUI
+/// would otherwise not learn the pane was activated. Only downs: synthesizing
+/// ups would complete clicks through GPUI.
+extern "C" fn send_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    unsafe {
+        let event_type: NSEventType = msg_send![native_event, type];
+        if matches!(
+            event_type,
+            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+        ) {
+            let window_state = get_window_state(this);
+            let point: NSPoint = msg_send![native_event, locationInWindow];
+            if is_native_view_passthrough(&window_state, point) {
+                // Through the view, not this window (which has no `inputContext`).
+                let native_view = window_state.as_ref().lock().native_view.as_ptr();
+                handle_view_event(&*native_view, sel!(mouseDown:), native_event);
+            }
+        }
+        let _: () = msg_send![super(this, class!(NSWindow)), sendEvent: native_event];
     }
 }
 

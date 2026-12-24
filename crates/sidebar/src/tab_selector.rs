@@ -1,5 +1,5 @@
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
-use agent_ui::{AgentPanel, AgentThreadSource, NewExternalAgentThread};
+use agent_ui::{Agent, AgentPanel, AgentThreadSource};
 use editor::Editor;
 use gpui::{
     Action as _, Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, Pixels, Render,
@@ -669,18 +669,23 @@ impl TabSelector {
                             let weak_workspace = weak_workspace.clone();
                             move |window, cx| {
                                 if let Some(workspace) = weak_workspace.upgrade() {
-                                    workspace.update(cx, |workspace, cx| {
-                                        workspace.focus_panel::<AgentPanel>(window, cx);
-                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                                            panel.update(cx, |panel, cx| {
-                                                panel.new_native_agent_thread(
-                                                    AgentThreadSource::Sidebar,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    });
+                                    // Only read the workspace here: updating it
+                                    // again inside `open_new_agent_thread_item`
+                                    // would panic on a re-entrant update.
+                                    let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+                                    if panel.is_none() {
+                                        log::warn!("tab selector: no AgentPanel in workspace, cannot open new agent item");
+                                    }
+                                    if let Some(panel) = panel {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.open_new_agent_thread_item(
+                                                Agent::NativeAgent,
+                                                AgentThreadSource::Sidebar,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 }
                             }
                         }),
@@ -696,18 +701,23 @@ impl TabSelector {
                     let weak_workspace = weak_workspace.clone();
                     move |window, cx| {
                         if let Some(workspace) = weak_workspace.upgrade() {
-                            workspace.update(cx, |workspace, cx| {
-                                workspace.focus_panel::<AgentPanel>(window, cx);
-                                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.new_external_agent_thread(
-                                            &NewExternalAgentThread::new(agent_id.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            });
+                            // Only read the workspace here: updating it
+                            // again inside `open_new_agent_thread_item`
+                            // would panic on a re-entrant update.
+                            let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+                            if panel.is_none() {
+                                log::warn!("tab selector: no AgentPanel in workspace, cannot open new agent item");
+                            }
+                            if let Some(panel) = panel {
+                                panel.update(cx, |panel, cx| {
+                                    panel.open_new_agent_thread_item(
+                                        Agent::from(agent_id.clone()),
+                                        AgentThreadSource::Sidebar,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
                         }
                     }
                 }));

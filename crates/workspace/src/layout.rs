@@ -25,4 +25,5 @@ pub enum LayoutRole {
     AltTerminal,
     Editor,
     AltEditor,
+    Agent,
 }

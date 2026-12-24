@@ -6637,7 +6637,7 @@ impl Workspace {
     ) -> Entity<Pane> {
         if self.layout == Layout::TwoColumn {
             let column = match role {
-                LayoutRole::Terminal | LayoutRole::AltEditor => 0,
+                LayoutRole::Terminal | LayoutRole::Agent | LayoutRole::AltEditor => 0,
                 LayoutRole::AltTerminal | LayoutRole::Editor => 1,
             };
 

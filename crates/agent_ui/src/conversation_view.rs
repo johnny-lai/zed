@@ -62,8 +62,8 @@ use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
 use ui::{
     Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
     DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
-    KeyBinding, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, WithScrollbar, prelude::*,
-    right_click_menu,
+    KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, TintColor, Tooltip,
+    WithScrollbar, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, defer,
@@ -73,7 +73,8 @@ use util::{
     time::duration_alt_display,
 };
 use workspace::{
-    CollaboratorId, MultiWorkspace, NewTerminal, PathList, Workspace, path_link::sanitize_path_text,
+    CollaboratorId, Item, MultiWorkspace, NewTerminal, Open, PathList, Workspace,
+    path_link::sanitize_path_text,
 };
 use zed_actions::agent::{Chat, ToggleModelSelector};
 
@@ -4063,6 +4064,76 @@ impl Render for ConversationView {
                     },
                 ))
             })
+    }
+}
+
+/// A [`ConversationView`] presented as a regular pane item, so agent
+/// threads get a tab and show up in the tab selector like any other view.
+pub struct AgentThreadItem {
+    conversation_view: Entity<ConversationView>,
+    project: Entity<Project>,
+    focus_handle: FocusHandle,
+}
+
+impl AgentThreadItem {
+    pub fn new(
+        conversation_view: Entity<ConversationView>,
+        project: Entity<Project>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&conversation_view, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&project, |_, _, cx| cx.notify()).detach();
+        Self {
+            conversation_view,
+            project,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl Focusable for AgentThreadItem {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.conversation_view.read(cx).focus_handle(cx)
+    }
+}
+
+impl Item for AgentThreadItem {
+    type Event = ();
+
+    fn include_in_nav_history() -> bool {
+        false
+    }
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::ZedAgent).color(Color::Muted))
+    }
+
+    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        self.conversation_view.read(cx).title(cx)
+    }
+}
+
+impl EventEmitter<()> for AgentThreadItem {}
+
+impl Render for AgentThreadItem {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.project.read(cx).visible_worktrees(cx).next().is_none() {
+            return v_flex().size_full().child(
+                ProjectEmptyState::new(
+                    "Agent",
+                    self.focus_handle.clone(),
+                    KeyBinding::for_action_in(&Open::default(), &self.focus_handle, cx),
+                )
+                .on_open_project(|_, window, cx| {
+                    window.dispatch_action(Open::default().boxed_clone(), cx);
+                })
+                .on_clone_repo(|_, window, cx| {
+                    window.dispatch_action(git::Clone.boxed_clone(), cx);
+                }),
+            );
+        }
+        v_flex().size_full().child(self.conversation_view.clone())
     }
 }
 

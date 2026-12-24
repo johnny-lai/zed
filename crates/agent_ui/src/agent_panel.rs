@@ -49,10 +49,11 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, AgentThreadItem, ConversationView, CopyThreadToClipboard, Follow,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -98,8 +99,9 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    CollaboratorId, DraggedSelection, DraggedTab, LayoutRole, MultiWorkspace, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
 };
@@ -1947,6 +1949,42 @@ impl AgentPanel {
 
         self.selected_agent = Agent::NativeAgent;
         self.activate_new_thread(true, source, window, cx);
+    }
+
+    /// Opens a new thread as a regular pane item (with a tab) in the
+    /// `LayoutRole::Agent` pane, instead of showing it in the agent panel.
+    pub fn open_new_agent_thread_item(
+        &mut self,
+        agent: Agent,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Unlike the panel flow, do not bail when no project is open:
+        // the item renders a "no project" empty state until one is opened.
+        log::debug!(
+            "open_new_agent_thread_item: creating thread for {agent:?} \
+             (has_open_project={})",
+            self.has_open_project(cx)
+        );
+        let thread = self.create_agent_thread_with_server(
+            agent, None, None, None, None, None, None, source, window, cx,
+        );
+        let Some(workspace) = self.workspace.upgrade() else {
+            log::warn!("open_new_agent_thread_item: workspace handle is dead, bailing");
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.pane_for_layout_role(LayoutRole::Agent, window, cx);
+            let item = cx.new(|cx| {
+                AgentThreadItem::new(
+                    thread.conversation_view.clone(),
+                    workspace.project().clone(),
+                    cx,
+                )
+            });
+            workspace.add_item(pane, Box::new(item), None, true, true, window, cx);
+        });
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
@@ -9895,6 +9933,91 @@ mod tests {
         });
 
         (panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_open_new_agent_thread_item_adds_pane_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        let _stub_connection =
+            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_new_agent_thread_item(Agent::Stub, AgentThreadSource::Sidebar, window, cx);
+        });
+        cx.run_until_parked();
+
+        let item_count = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .panes()
+                .iter()
+                .flat_map(|pane| pane.read(cx).items())
+                .filter(|item| item.downcast::<AgentThreadItem>().is_some())
+                .count()
+        });
+        assert_eq!(item_count, 1, "expected one AgentThreadItem in a pane");
+    }
+
+    #[gpui::test]
+    async fn test_open_new_agent_thread_item_with_empty_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        let _stub_connection =
+            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_new_agent_thread_item(Agent::Stub, AgentThreadSource::Sidebar, window, cx);
+        });
+        cx.run_until_parked();
+
+        let item_count = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .panes()
+                .iter()
+                .flat_map(|pane| pane.read(cx).items())
+                .filter(|item| item.downcast::<AgentThreadItem>().is_some())
+                .count()
+        });
+        assert_eq!(item_count, 1, "expected one AgentThreadItem in a pane");
     }
 
     fn expected_terminal_drop_text(paths: &[PathBuf]) -> String {

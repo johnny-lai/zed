@@ -1,12 +1,17 @@
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
+use agent_ui::{AgentPanel, AgentThreadSource, NewExternalAgentThread};
 use editor::Editor;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, Pixels, Render, TaskExt, Window,
-    prelude::*, px,
+    Action as _, Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, Pixels, Render,
+    TaskExt, Window, prelude::*, px,
 };
+use project::AgentId;
 use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SettingsStore};
-use ui::{Icon, IconButtonShape, IconName, IconSize, Label, Tooltip, prelude::*, utils::platform_title_bar_height};
+use ui::{
+    ContextMenu, ContextMenuEntry, Icon, IconButtonShape, IconName, IconSize, Label, PopoverMenu,
+    PopoverMenuHandle, Tooltip, prelude::*, utils::platform_title_bar_height,
+};
 use workspace::item::TabContentParams;
 use workspace::{
     DraggedTab, Event as WorkspaceEvent, MultiWorkspace, MultiWorkspaceEvent, Pane,
@@ -26,6 +31,7 @@ pub struct TabSelector {
     collapsed: bool,
     focus_handle: FocusHandle,
     search_editor: Entity<Editor>,
+    new_menu_handle: PopoverMenuHandle<ContextMenu>,
     _multi_workspace_subscription: gpui::Subscription,
     workspace_subscriptions: Vec<gpui::Subscription>,
 }
@@ -82,6 +88,7 @@ impl TabSelector {
             collapsed: false,
             focus_handle,
             search_editor,
+            new_menu_handle: PopoverMenuHandle::default(),
             _multi_workspace_subscription: multi_workspace_subscription,
             workspace_subscriptions,
         }
@@ -580,6 +587,157 @@ impl TabSelector {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_collapsed(cx)))
     }
 
+    fn render_new_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ContextMenu>> {
+        let workspace = self.multi_workspace.read(cx).workspace().clone();
+        let weak_workspace = workspace.downgrade();
+
+        // ACP agents are the external agents enabled in settings; terminal
+        // CLI agents (bare `claude` / `codex` shells) are not listed here.
+        let agent_server_store = workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .agent_server_store()
+            .clone();
+        let registry_store = project::AgentRegistryStore::try_global(cx);
+        let registry_store_ref = registry_store.as_ref().map(|store| store.read(cx));
+        let agent_server_store_ref = agent_server_store.read(cx);
+        let mut external_agents: Vec<(AgentId, SharedString, Option<SharedString>)> =
+            agent_server_store_ref
+                .external_agents()
+                .map(|agent_id| {
+                    let display_name = agent_server_store_ref
+                        .agent_display_name(agent_id)
+                        .or_else(|| {
+                            registry_store_ref
+                                .as_ref()
+                                .and_then(|store| store.agent(agent_id))
+                                .map(|agent| agent.name().clone())
+                        })
+                        .unwrap_or_else(|| agent_id.0.clone());
+                    let icon_path = agent_server_store_ref.agent_icon(agent_id).or_else(|| {
+                        registry_store_ref
+                            .as_ref()
+                            .and_then(|store| store.agent(agent_id))
+                            .and_then(|agent| agent.icon_path().cloned())
+                    });
+                    (agent_id.clone(), display_name, icon_path)
+                })
+                .collect();
+        external_agents.sort_by_key(|(_, display_name, _)| display_name.to_lowercase());
+
+        Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
+            menu = menu
+                .item(
+                    ContextMenuEntry::new("Terminal")
+                        .icon(IconName::Terminal)
+                        .icon_color(Color::Muted)
+                        .handler(|window, cx| {
+                            window.dispatch_action(
+                                workspace::NewCenterTerminal::default().boxed_clone(),
+                                cx,
+                            )
+                        }),
+                )
+                .item(
+                    ContextMenuEntry::new("Blank Editor")
+                        .icon(IconName::FileTextOutlined)
+                        .icon_color(Color::Muted)
+                        .handler(|window, cx| {
+                            window.dispatch_action(workspace::NewFile.boxed_clone(), cx)
+                        }),
+                )
+                .item(
+                    ContextMenuEntry::new("Browser View")
+                        .icon(IconName::ToolWeb)
+                        .icon_color(Color::Muted)
+                        .handler(|window, cx| {
+                            window.dispatch_action(browser_view::OpenBrowser.boxed_clone(), cx)
+                        }),
+                )
+                .separator()
+                .header("Agents")
+                .item(
+                    ContextMenuEntry::new("Zed Agent")
+                        .icon(IconName::ZedAgent)
+                        .icon_color(Color::Muted)
+                        .handler({
+                            let weak_workspace = weak_workspace.clone();
+                            move |window, cx| {
+                                if let Some(workspace) = weak_workspace.upgrade() {
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.focus_panel::<AgentPanel>(window, cx);
+                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.new_native_agent_thread(
+                                                    AgentThreadSource::Sidebar,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        }),
+                );
+            for (agent_id, display_name, icon_path) in external_agents {
+                let mut entry = ContextMenuEntry::new(display_name).icon_color(Color::Muted);
+                if let Some(icon_path) = icon_path {
+                    entry = entry.custom_icon_svg(icon_path);
+                } else {
+                    entry = entry.icon(IconName::Sparkle);
+                }
+                menu = menu.item(entry.handler({
+                    let weak_workspace = weak_workspace.clone();
+                    move |window, cx| {
+                        if let Some(workspace) = weak_workspace.upgrade() {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.new_external_agent_thread(
+                                            &NewExternalAgentThread::new(agent_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }));
+            }
+            menu
+        }))
+    }
+
+    fn render_new_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_right = self.side(cx) == SidebarSide::Right;
+        let weak_self = cx.weak_entity();
+        PopoverMenu::new("tab-selector-new")
+            .trigger_with_tooltip(
+                IconButton::new("tab-selector-new", IconName::Plus).icon_size(IconSize::Small),
+                |window, cx| Tooltip::text("New...")(window, cx),
+            )
+            .anchor(if on_right {
+                Anchor::BottomLeft
+            } else {
+                Anchor::BottomRight
+            })
+            .with_handle(self.new_menu_handle.clone())
+            .menu(move |window, cx| {
+                weak_self
+                    .update(cx, |this, cx| this.render_new_menu(window, cx))
+                    .ok()
+                    .flatten()
+            })
+    }
+
     fn render_sidebar_bottom_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_right = self.side(cx) == SidebarSide::Right;
 
@@ -591,6 +749,7 @@ impl TabSelector {
             .border_color(cx.theme().colors().border)
             .child(self.render_sidebar_toggle_button(cx))
             .child(div().flex_1())
+            .child(self.render_new_button(cx))
             .child(self.render_toggle_collapse_button(cx))
     }
 }
@@ -713,8 +872,12 @@ impl Render for TabSelector {
                             .child(self.search_editor.clone()),
                     ),
             )
-            .when(!self.collapsed, |this| this.child(self.render_tabs(window, cx)))
-            .when(self.collapsed, |this| this.child(self.render_collapsed_tabs(window, cx)))
+            .when(!self.collapsed, |this| {
+                this.child(self.render_tabs(window, cx))
+            })
+            .when(self.collapsed, |this| {
+                this.child(self.render_collapsed_tabs(window, cx))
+            })
             .child(self.render_sidebar_bottom_bar(cx))
     }
 }

@@ -219,13 +219,22 @@ impl BrowserHostHistory {
 
     fn record(&self, host: String) {
         self.record_host(host);
-        let serialized = serde_json::to_string(&*self.hosts.borrow()).log_err();
-        if let Some(serialized) = serialized {
-            if let Some(parent) = Self::history_file_path().parent() {
-                std::fs::create_dir_all(parent).log_err();
-            }
-            std::fs::write(Self::history_file_path(), serialized).log_err();
+        self.persist();
+    }
+
+    fn clear(&self) {
+        self.hosts.borrow_mut().clear();
+        self.persist();
+    }
+
+    fn persist(&self) {
+        let Ok(serialized) = serde_json::to_string(&*self.hosts.borrow()) else {
+            return;
+        };
+        if let Some(parent) = Self::history_file_path().parent() {
+            std::fs::create_dir_all(parent).log_err();
         }
+        std::fs::write(Self::history_file_path(), serialized).log_err();
     }
 
     fn suggestions(&self, query: &str) -> Vec<String> {
@@ -237,6 +246,13 @@ fn ensure_host_history_global(cx: &mut App) {
     if !cx.has_global::<BrowserHostHistory>() {
         cx.set_global(BrowserHostHistory::load());
     }
+}
+
+/// Clears all remembered hosts, so address-bar autocomplete starts empty.
+/// Any open browser panes pick this up on their next keystroke.
+pub fn clear_host_history(cx: &mut App) {
+    ensure_host_history_global(cx);
+    cx.global::<BrowserHostHistory>().clear();
 }
 
 fn record_visited_host(cx: &mut App, url: &str) {

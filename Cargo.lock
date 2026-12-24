@@ -17139,6 +17139,7 @@ dependencies = [
  "agent_skills",
  "anyhow",
  "audio",
+ "browser_view",
  "client",
  "cloud_api_types",
  "codestral",

@@ -74,6 +74,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         panels_page(),
         debugger_page(),
         terminal_page(),
+        browser_page(),
         version_control_page(),
         collaboration_page(),
         ai_page(cx),
@@ -7248,6 +7249,60 @@ fn debugger_page() -> SettingsPage {
     }
 }
 
+fn browser_page() -> SettingsPage {
+    fn general_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader("General"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Browser Link Open Behavior",
+                description: "Where links opened from elsewhere in the app (e.g. the terminal) appear.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("browser.link_open_behavior"),
+                    pick: |settings_content| {
+                        settings_content
+                            .browser
+                            .as_ref()
+                            .and_then(|browser| browser.link_open_behavior.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .browser
+                            .get_or_insert_default()
+                            .link_open_behavior = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    fn history_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader("History"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Address Bar History".into(),
+                description: Some(
+                    "Hosts remembered for address-bar autocomplete. Clearing this removes all remembered hosts.".into(),
+                ),
+                button_text: "Clear History".into(),
+                on_click: Arc::new(|_settings_window, _window, cx| {
+                    browser_view::clear_host_history(cx);
+                }),
+                files: USER,
+            }),
+        ]
+    }
+
+    let items: Box<[SettingsPageItem]> = concat_sections!(general_section(), history_section());
+
+    SettingsPage {
+        title: "Browser",
+        items,
+    }
+}
+
 fn terminal_page() -> SettingsPage {
     fn environment_section() -> [SettingsPageItem; 5] {
         [
@@ -10732,30 +10787,8 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 5] {
+    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 4] {
         [
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Browser Link Open Behavior",
-                description: "Where links opened from elsewhere in the app (e.g. the terminal) appear.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("browser.link_open_behavior"),
-                    pick: |settings_content| {
-                        settings_content
-                            .browser
-                            .as_ref()
-                            .and_then(|browser| browser.link_open_behavior.as_ref())
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .browser
-                            .get_or_insert_default()
-                            .link_open_behavior = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Image Viewer",
                 description: "The unit for image file sizes.",

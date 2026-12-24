@@ -1,12 +1,15 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use editor::Editor;
 use futures::StreamExt as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, Corners, DispatchPhase, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
+    EventEmitter, FocusHandle, Focusable, Global, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, IntoElement, LayoutId, MouseDownEvent, ParentElement, Pixels, Render,
-    SharedString, Style, Styled, Subscription, Task, Window, actions, div, relative, size,
+    SharedString, Style, Styled, Subscription, Task, Window, actions, deferred, div, relative,
+    size,
 };
 #[cfg(target_os = "linux")]
 use gpui::{
@@ -15,7 +18,6 @@ use gpui::{
 };
 use settings::{LinkOpenBehavior, RegisterSetting, Settings};
 use ui::{Tooltip, prelude::*};
-#[cfg(target_os = "linux")]
 use util::ResultExt as _;
 use workspace::{
     LayoutRole, Pane, Workspace,
@@ -57,6 +59,7 @@ impl Settings for BrowserSettings {
 }
 
 pub fn init(cx: &mut App) {
+    ensure_host_history_global(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|workspace, _: &OpenBrowser, window, cx| {
             open_url(workspace, DEFAULT_URL, window, cx);
@@ -144,7 +147,10 @@ fn most_recent_browser(
 ) -> Option<(Entity<Pane>, Entity<BrowserView>)> {
     let mut result: Option<(Entity<Pane>, Entity<BrowserView>, Instant)> = None;
     for pane in workspace.panes() {
-        let browsers = pane.read(cx).items_of_type::<BrowserView>().collect::<Vec<_>>();
+        let browsers = pane
+            .read(cx)
+            .items_of_type::<BrowserView>()
+            .collect::<Vec<_>>();
         for browser in browsers {
             let last_used_at = browser.read(cx).last_used_at;
             if result
@@ -161,9 +167,7 @@ fn most_recent_browser(
 fn normalize_url_input(input: &str) -> String {
     if input.contains("://") {
         input.to_string()
-    } else if !input.contains(' ')
-        && (input.starts_with("localhost") || input.contains('.'))
-    {
+    } else if !input.contains(' ') && (input.starts_with("localhost") || input.contains('.')) {
         format!("https://{input}")
     } else {
         format!(
@@ -171,6 +175,138 @@ fn normalize_url_input(input: &str) -> String {
             urlencoding::encode(input)
         )
     }
+}
+
+const MAX_HISTORY_HOSTS: usize = 100;
+const MAX_HOST_SUGGESTIONS: usize = 8;
+
+/// Hosts of the pages visited in browser panes, most recently visited first.
+/// Shared by all browser panes and persisted so autocomplete survives restarts.
+#[derive(Default)]
+pub struct BrowserHostHistory {
+    hosts: RefCell<Vec<String>>,
+}
+
+impl Global for BrowserHostHistory {}
+
+impl BrowserHostHistory {
+    fn history_file_path() -> PathBuf {
+        paths::state_dir().join("browser-host-history.json")
+    }
+
+    pub fn load() -> Self {
+        let Ok(contents) = std::fs::read_to_string(Self::history_file_path()) else {
+            return Self::default();
+        };
+        let Ok(hosts) = serde_json::from_str::<Vec<String>>(&contents) else {
+            return Self::default();
+        };
+        let history = Self::default();
+        for host in hosts {
+            if let Some(host) = normalize_host(&host) {
+                history.record_host(host);
+            }
+        }
+        history
+    }
+
+    fn record_host(&self, host: String) {
+        let mut hosts = self.hosts.borrow_mut();
+        hosts.retain(|existing| existing != &host);
+        hosts.insert(0, host);
+        hosts.truncate(MAX_HISTORY_HOSTS);
+    }
+
+    fn record(&self, host: String) {
+        self.record_host(host);
+        let serialized = serde_json::to_string(&*self.hosts.borrow()).log_err();
+        if let Some(serialized) = serialized {
+            if let Some(parent) = Self::history_file_path().parent() {
+                std::fs::create_dir_all(parent).log_err();
+            }
+            std::fs::write(Self::history_file_path(), serialized).log_err();
+        }
+    }
+
+    fn suggestions(&self, query: &str) -> Vec<String> {
+        suggest_hosts(&self.hosts.borrow(), query)
+    }
+}
+
+fn ensure_host_history_global(cx: &mut App) {
+    if !cx.has_global::<BrowserHostHistory>() {
+        cx.set_global(BrowserHostHistory::load());
+    }
+}
+
+fn record_visited_host(cx: &mut App, url: &str) {
+    ensure_host_history_global(cx);
+    if let Some(host) = host_from_url(url) {
+        cx.global::<BrowserHostHistory>().record(host);
+    }
+}
+
+/// Normalizes a bare host (lowercase, no trailing dot). Returns `None` for
+/// strings that cannot be a hostname.
+fn normalize_host(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('-')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Extracts the host from a URL, for remembering visited hosts. Only
+/// hostnames (including `localhost` and IP literals) are returned.
+fn host_from_url(url: &str) -> Option<String> {
+    let authority = url.split("://").nth(1)?;
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(stripped) = host.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    let host = normalize_host(host)?;
+    (host.contains('.') || host == "localhost").then_some(host)
+}
+
+/// Extracts the host portion currently typed in the address bar, if the input
+/// looks like an address rather than a search query.
+fn host_from_input(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.is_empty() || input.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority = input.split("://").last().unwrap_or(input);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    normalize_host(host)
+}
+
+/// Returns remembered hosts starting with `query` (case-insensitive), most
+/// recently visited first, excluding the host already fully typed.
+fn suggest_hosts(hosts: &[String], query: &str) -> Vec<String> {
+    let query = query.to_ascii_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    hosts
+        .iter()
+        .filter(|host| host.starts_with(query.as_str()) && **host != query)
+        .take(MAX_HOST_SUGGESTIONS)
+        .cloned()
+        .collect()
 }
 
 pub enum WebViewEvent {
@@ -221,7 +357,9 @@ mod webview {
             .with_document_title_changed_handler({
                 let events = events.clone();
                 move |title| {
-                    events.unbounded_send(WebViewEvent::TitleChanged(title)).ok();
+                    events
+                        .unbounded_send(WebViewEvent::TitleChanged(title))
+                        .ok();
                 }
             })
             .with_new_window_req_handler({
@@ -450,7 +588,10 @@ mod webview {
             // the macOS `with_new_window_req_handler` behavior of opening it
             // in the same webview rather than a real new window.
             web_view.connect_create(move |_web_view, navigation_action| {
-                if let Some(uri) = navigation_action.request().and_then(|request| request.uri()) {
+                if let Some(uri) = navigation_action
+                    .request()
+                    .and_then(|request| request.uri())
+                {
                     events
                         .unbounded_send(WebViewEvent::OpenUrlInPage(uri.to_string()))
                         .ok();
@@ -715,6 +856,8 @@ pub struct BrowserView {
     webview: Option<webview::NativeWebView>,
     title: Option<SharedString>,
     current_url: String,
+    host_suggestions: Vec<String>,
+    selected_suggestion: Option<usize>,
     last_used_at: Instant,
     error: Option<SharedString>,
     _event_task: Option<Task<()>>,
@@ -728,11 +871,7 @@ pub struct BrowserView {
 }
 
 impl BrowserView {
-    pub fn new(
-        url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Enter address", window, cx);
@@ -782,22 +921,50 @@ impl BrowserView {
             }),
         ];
 
+        // Recompute hostname suggestions as the user types, and drop them
+        // whenever the address bar loses focus.
+        let address_subscription = cx.subscribe_in(
+            &address_editor,
+            window,
+            |browser, _, event, window, cx| match event {
+                editor::EditorEvent::Edited { .. }
+                | editor::EditorEvent::BufferEdited
+                | editor::EditorEvent::Focused => {
+                    browser.refresh_host_suggestions(window, cx);
+                }
+                editor::EditorEvent::Blurred => {
+                    if browser.clear_host_suggestions() {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
+
         Self {
             focus_handle,
             address_editor,
             webview,
             title: None,
             current_url: url,
+            host_suggestions: Vec::new(),
+            selected_suggestion: None,
             last_used_at: Instant::now(),
             error,
             _event_task: event_task,
-            _subscriptions: subscriptions,
+            _subscriptions: {
+                let mut subscriptions = subscriptions;
+                subscriptions.push(address_subscription);
+                subscriptions
+            },
             #[cfg(target_os = "linux")]
             last_painted_frame: None,
         }
     }
 
     pub fn navigate_to(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        record_visited_host(cx, url);
+        self.clear_host_suggestions();
         self.current_url = url.to_string();
         self.last_used_at = Instant::now();
         if let Some(webview) = &self.webview {
@@ -825,6 +992,7 @@ impl BrowserView {
                 self.last_used_at = Instant::now();
                 if url != self.current_url {
                     self.current_url = url.clone();
+                    record_visited_host(cx, &url);
                     cx.emit(BrowserEvent::TitleChanged);
                 }
                 if !self.address_editor.focus_handle(cx).is_focused(window)
@@ -849,15 +1017,125 @@ impl BrowserView {
         }
     }
 
+    fn refresh_host_suggestions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let input = self.address_editor.read(cx).text(cx);
+        if !self.address_editor.focus_handle(cx).is_focused(window)
+            || input.trim().is_empty()
+            || input.trim() == self.current_url
+        {
+            if self.clear_host_suggestions() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(query) = host_from_input(&input) else {
+            if self.clear_host_suggestions() {
+                cx.notify();
+            }
+            return;
+        };
+        ensure_host_history_global(cx);
+        let suggestions = cx.global::<BrowserHostHistory>().suggestions(&query);
+        if suggestions != self.host_suggestions {
+            self.host_suggestions = suggestions;
+            self.selected_suggestion = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_host_suggestions(&mut self) -> bool {
+        if self.host_suggestions.is_empty() && self.selected_suggestion.is_none() {
+            return false;
+        }
+        self.host_suggestions.clear();
+        self.selected_suggestion = None;
+        true
+    }
+
+    fn move_suggestion_selection(&mut self, forward: bool) {
+        if self.host_suggestions.is_empty() {
+            return;
+        }
+        let last_index = self.host_suggestions.len() - 1;
+        self.selected_suggestion = match (forward, self.selected_suggestion) {
+            (true, None) => Some(0),
+            (true, Some(index)) => Some((index + 1).min(last_index)),
+            (false, None) => Some(last_index),
+            (false, Some(index)) => Some(index.saturating_sub(1)),
+        };
+    }
+
+    fn navigate_to_suggestion(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host_suggestions.get(index).cloned() else {
+            return;
+        };
+        self.navigate_to(&format!("https://{host}"), window, cx);
+        self.return_focus_to_page(window, cx);
+    }
+
+    /// Moves focus back to the page after navigating from the address bar.
+    /// GPUI focus must move off the address editor (not just native focus to
+    /// the webview), or the editor keeps rendering its flashing cursor even
+    /// though text input now goes to the page.
+    fn return_focus_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        if let Some(webview) = &self.webview {
+            webview.focus();
+        }
+    }
+
+    /// Handles arrow/tab keys captured before the address editor sees them,
+    /// so they move through hostname suggestions instead of the cursor.
+    fn address_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() || self.host_suggestions.is_empty() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "down" => {
+                self.move_suggestion_selection(true);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                self.move_suggestion_selection(false);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "tab" => {
+                if let Some(index) = self.selected_suggestion.or(Some(0)) {
+                    if let Some(host) = self.host_suggestions.get(index).cloned() {
+                        self.clear_host_suggestions();
+                        self.address_editor
+                            .update(cx, |editor, cx| editor.set_text(host, window, cx));
+                        cx.stop_propagation();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn confirm_address(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_suggestion {
+            self.navigate_to_suggestion(index, window, cx);
+            return;
+        }
         let input = self.address_editor.read(cx).text(cx).trim().to_string();
         if input.is_empty() {
             return;
         }
         self.navigate_to(&normalize_url_input(&input), window, cx);
-        if let Some(webview) = &self.webview {
-            webview.focus();
-        }
+        self.return_focus_to_page(window, cx);
     }
 
     fn focus_address_bar(
@@ -988,15 +1266,76 @@ impl Render for BrowserView {
                             })),
                     )
                     .child(
+                        // The dropdown is absolutely positioned under the
+                        // input box (and painted deferred, over the page)
+                        // so it neither expands the toolbar vertically nor
+                        // exceeds the input box's width.
                         div()
                             .flex_1()
+                            .relative()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
                             .border_1()
                             .border_color(colors.border_variant)
                             .bg(colors.editor_background)
-                            .child(self.address_editor.clone()),
+                            .capture_key_down(cx.listener(Self::address_key_down))
+                            .child(self.address_editor.clone())
+                            .when(!self.host_suggestions.is_empty(), |this| {
+                                let selected_suggestion = self.selected_suggestion;
+                                let suggestions: Vec<SharedString> = self
+                                    .host_suggestions
+                                    .iter()
+                                    .map(SharedString::from)
+                                    .collect();
+                                this.child(deferred(
+                                    div()
+                                        .occlude()
+                                        .absolute()
+                                        .top_full()
+                                        .left_0()
+                                        .right_0()
+                                        .py_0p5()
+                                        .border_l_1()
+                                        .border_r_1()
+                                        .border_b_1()
+                                        .border_color(colors.border_variant)
+                                        .bg(colors.editor_background)
+                                        .children(suggestions.into_iter().enumerate().map(
+                                            |(index, host)| {
+                                                div()
+                                                    .id(("browser-host-suggestion", index))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .when(
+                                                        selected_suggestion == Some(index),
+                                                        |this| this.bg(colors.element_background),
+                                                    )
+                                                    .on_hover(cx.listener(
+                                                        move |browser, hovered, _, cx| {
+                                                            if *hovered
+                                                                && browser.selected_suggestion
+                                                                    != Some(index)
+                                                            {
+                                                                browser.selected_suggestion =
+                                                                    Some(index);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |browser, _, window, cx| {
+                                                            browser.navigate_to_suggestion(
+                                                                index, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(Label::new(host).single_line())
+                                            },
+                                        )),
+                                ))
+                            }),
                     ),
             )
             .child(div().flex_1().min_h_0().w_full().map(|content| {
@@ -1105,7 +1444,10 @@ impl Element for WebViewElement {
             if phase == DispatchPhase::Bubble && has_webview && !bounds.contains(&event.position) {
                 // Clicking outside the page returns keyboard focus to GPUI.
                 window.reclaim_native_focus();
-            } else if phase == DispatchPhase::Bubble && has_webview && bounds.contains(&event.position) {
+            } else if phase == DispatchPhase::Bubble
+                && has_webview
+                && bounds.contains(&event.position)
+            {
                 // Clicking inside the page gives GPUI keyboard focus so that
                 // actions like Cmd+W dispatch to the browser pane.
                 window.reclaim_native_focus();
@@ -1158,9 +1500,9 @@ impl Element for WebViewElement {
                 .log_err()
                 .is_some()
             {
-                let previous = self
-                    .browser
-                    .update(cx, |browser, _cx| browser.last_painted_frame.replace(frame.clone()));
+                let previous = self.browser.update(cx, |browser, _cx| {
+                    browser.last_painted_frame.replace(frame.clone())
+                });
                 if let Some(previous) = previous {
                     if previous.id != frame.id {
                         window.drop_image(previous).log_err();
@@ -1246,7 +1588,11 @@ impl Element for WebViewElement {
                 if phase != DispatchPhase::Bubble || !focus_handle.is_focused(window) {
                     return;
                 }
-                let key = event.keystroke.key_char.as_deref().unwrap_or(&event.keystroke.key);
+                let key = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .unwrap_or(&event.keystroke.key);
                 if let Some(keyval) = webview::keyval_for_key(key) {
                     webview.dispatch_key(gdk::EventType::KeyPress, keyval);
                 }
@@ -1257,12 +1603,83 @@ impl Element for WebViewElement {
                 if phase != DispatchPhase::Bubble || !focus_handle.is_focused(window) {
                     return;
                 }
-                let key = event.keystroke.key_char.as_deref().unwrap_or(&event.keystroke.key);
+                let key = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .unwrap_or(&event.keystroke.key);
                 if let Some(keyval) = webview::keyval_for_key(key) {
                     webview.dispatch_key(gdk::EventType::KeyRelease, keyval);
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hosts(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn host_from_url_strips_scheme_userinfo_port_and_path() {
+        assert_eq!(
+            host_from_url("https://user:secret@Example.COM:8443/path?q=1#frag").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            host_from_url("http://localhost:3000/").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            host_from_url("https://docs.example.com/guide").as_deref(),
+            Some("docs.example.com")
+        );
+        assert_eq!(host_from_url("not a url"), None);
+        assert_eq!(host_from_url("https://"), None);
+    }
+
+    #[test]
+    fn host_from_input_only_accepts_addresses() {
+        assert_eq!(host_from_input("git").as_deref(), Some("git"));
+        assert_eq!(
+            host_from_input("https://GitHub.com:443/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(host_from_input("search query"), None);
+        assert_eq!(host_from_input(""), None);
+    }
+
+    #[test]
+    fn suggestions_are_prefix_matches_most_recent_first() {
+        let history = hosts(&["github.com", "gitlab.com", "google.com"]);
+        assert_eq!(
+            suggest_hosts(&history, "git"),
+            hosts(&["github.com", "gitlab.com"])
+        );
+        assert_eq!(
+            suggest_hosts(&history, "GIT"),
+            hosts(&["github.com", "gitlab.com"])
+        );
+        // A host that is already fully typed is not suggested again.
+        assert_eq!(suggest_hosts(&history, "github.com"), Vec::<String>::new());
+        // Only hostnames, not substrings elsewhere in the name.
+        assert_eq!(suggest_hosts(&history, "hub"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn recording_a_host_moves_it_to_the_front_without_duplicates() {
+        let history = BrowserHostHistory::default();
+        history.record_host("github.com".to_string());
+        history.record_host("google.com".to_string());
+        history.record_host("github.com".to_string());
+        assert_eq!(
+            history.hosts.borrow().as_slice(),
+            hosts(&["github.com", "google.com"]).as_slice()
+        );
     }
 }
 

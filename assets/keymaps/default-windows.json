@@ -1722,4 +1722,20 @@
       "right": ["tabular_data::MoveFocusedCell", { "direction": "right" }],
     },
   },
+  {
+    "context": "BrowserView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-l": "browser::FocusAddressBar",
+    },
+  },
+  {
+    // Deeper than the plain `Editor` `ctrl-l` binding, so the shortcut also
+    // works while the address input itself is focused.
+    "context": "BrowserView > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-l": "browser::FocusAddressBar",
+    },
+  },
 ]

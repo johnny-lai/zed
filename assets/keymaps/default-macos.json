@@ -1803,4 +1803,20 @@
       "right": ["tabular_data::MoveFocusedCell", { "direction": "right" }],
     },
   },
+  {
+    "context": "BrowserView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-l": "browser::FocusAddressBar",
+    },
+  },
+  {
+    // Deeper than the plain `Editor` `cmd-l` binding, so the shortcut also
+    // works while the address input itself is focused.
+    "context": "BrowserView > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-l": "browser::FocusAddressBar",
+    },
+  },
 ]
